@@ -58,6 +58,27 @@ static display_timing ToHaikuModeTimings(const NvModeTimings &nvKmsModeTimings) 
 	return haikuModeTimings;
 }
 
+// The one-line trace of every call into the accelerant goes to the kernel debug output, which is slow, and app_server makes dozens of
+// such calls (EDID, device info, pixel clock limits, ProposeMode for every mode) each time the workspace changes, while it has let go
+// of the screen it is setting the mode of (RenkuOS crashed in that time). The traces are written only when the file
+// ~/config/settings/nvidia_gsp_trace exists (looked for once, when the first call is traced).
+static bool TraceCalls()
+{
+	static int on = -1;
+	if (on < 0) {
+		char dir[B_PATH_NAME_LENGTH], path[B_PATH_NAME_LENGTH];
+		struct stat st;
+		on = 0;
+		if (find_directory(B_USER_SETTINGS_DIRECTORY, -1, false, dir, sizeof(dir)) == B_OK) {
+			snprintf(path, sizeof(path), "%s/nvidia_gsp_trace", dir);
+			on = stat(path, &st) == 0 ? 1 : 0;
+		}
+	}
+	return on == 1;
+}
+#define TRACE_CALL(text) do { if (TraceCalls()) debug_printf(text); } while (0)
+
+
 static NvModeTimings ToNvKmsModeTimings(const display_timing &haikuModeTimings) {
 	NvModeTimings nvKmsModeTimings {
 		.RRx1k        = CalcRefreshRate(haikuModeTimings),
@@ -483,7 +504,7 @@ void NvAccelerant::StopRetrace()
 
 void NvAccelerant::Init(int fd)
 {
-	debug_printf("NvAccelerant::Init\n");
+	TRACE_CALL("NvAccelerant::Init\n");
 
 	sInstance = new NvAccelerant(fd);
 	// only the accelerant that app_server initialises serves retrace; clones (Clone()) do not
@@ -494,21 +515,21 @@ static const char kCloneInfo[] = "/dev/graphics/nvidia0"; // FIXME
 
 ssize_t NvAccelerant::CloneInfoSize()
 {
-	debug_printf("NvAccelerant::CloneInfoSize\n");
+	TRACE_CALL("NvAccelerant::CloneInfoSize\n");
 
 	return strlen(kCloneInfo) + 1;
 }
 
 void NvAccelerant::GetCloneInfo(void* data)
 {
-	debug_printf("NvAccelerant::GetCloneInfo\n");
+	TRACE_CALL("NvAccelerant::GetCloneInfo\n");
 
 	strcpy((char*)data, kCloneInfo);
 }
 
 void NvAccelerant::Clone(void* data)
 {
-	debug_printf("NvAccelerant::Clone\n");
+	TRACE_CALL("NvAccelerant::Clone\n");
 
 	FileDesc devFd(open((char*)data, O_RDWR | O_CLOEXEC));
 	CheckErrno(devFd.Get());
@@ -518,7 +539,7 @@ void NvAccelerant::Clone(void* data)
 
 void NvAccelerant::Uninit()
 {
-	debug_printf("NvAccelerant::Uninit\n");
+	TRACE_CALL("NvAccelerant::Uninit\n");
 
 	delete sInstance;
 	sInstance = nullptr;
@@ -526,7 +547,7 @@ void NvAccelerant::Uninit()
 
 void NvAccelerant::GetDeviceInfo(accelerant_device_info* adi)
 {
-	debug_printf("NvAccelerant::GetDeviceInfo\n");
+	TRACE_CALL("NvAccelerant::GetDeviceInfo\n");
 
 	NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS getNameParams = {
 		.gpuNameStringFlags = NV2080_CTRL_GPU_GET_NAME_STRING_FLAGS_TYPE_ASCII,
@@ -547,14 +568,14 @@ void NvAccelerant::GetDeviceInfo(accelerant_device_info* adi)
 
 uint32 NvAccelerant::ModeCount()
 {
-	debug_printf("NvAccelerant::ModeCount\n");
+	TRACE_CALL("NvAccelerant::ModeCount\n");
 
 	return fModeList.size();
 }
 
 void NvAccelerant::GetModeList(display_mode* mode)
 {
-	debug_printf("NvAccelerant::GetModeList\n");
+	TRACE_CALL("NvAccelerant::GetModeList\n");
 
 	int32 i = 0;
 	for (const auto &nvKmsMode: fModeList) {
@@ -616,7 +637,7 @@ bool IsDisplayModeWithinBounds(display_mode &mode, const display_mode &low, cons
 
 status_t NvAccelerant::ProposeMode(display_mode *target, display_mode *low, display_mode *high)
 {
-	debug_printf("NvAccelerant::ProposeMode\n");
+	TRACE_CALL("NvAccelerant::ProposeMode\n");
 
 	for (int32 i = 0; i < fModeList.size(); i++) {
 		const auto &nvKmsMode = fModeList[i];
@@ -652,7 +673,7 @@ status_t NvAccelerant::ProposeMode(display_mode *target, display_mode *low, disp
 
 void NvAccelerant::SetDisplayMode(display_mode* modeToSet)
 {
-	debug_printf("NvAccelerant::SetDisplayMode\n");
+	TRACE_CALL("NvAccelerant::SetDisplayMode\n");
 
 	if (
 		modeToSet->virtual_width != modeToSet->timing.h_display ||
@@ -661,6 +682,29 @@ void NvAccelerant::SetDisplayMode(display_mode* modeToSet)
 		modeToSet->v_display_start != 0
 	) {
 		RaiseErrno(EINVAL);
+	}
+
+	// app_server sets the mode again on every workspace switch, also when it is the one that is set already. Doing the whole
+	// modeset again (the head is shut down and brought up, a new frame buffer is made and the old one dropped) takes long
+	// enough for app_server's compositor to be at work with the screen it has just let go of (it crashed in
+	// Compositor::_Present), and blanks the screen for no reason. The same mode on the same frame buffer is left as it is.
+	if (fFramebuffer.IsSet() && fCurrentMode.timings.hVisible != 0) {
+		// (the mode that was set is compared with the one asked for as it would be set: the same conversion on both sides)
+		const NvModeTimings &set = fCurrentMode.timings;
+		const NvModeTimings wanted = ToNvKmsMode(*modeToSet).timings;
+		if (set.pixelClockHz == wanted.pixelClockHz
+			&& set.hVisible == wanted.hVisible && set.hSyncStart == wanted.hSyncStart
+			&& set.hSyncEnd == wanted.hSyncEnd && set.hTotal == wanted.hTotal
+			&& set.vVisible == wanted.vVisible && set.vSyncStart == wanted.vSyncStart
+			&& set.vSyncEnd == wanted.vSyncEnd && set.vTotal == wanted.vTotal
+			&& set.interlaced == wanted.interlaced
+			&& set.hSyncPos == wanted.hSyncPos && set.vSyncPos == wanted.vSyncPos
+			&& modeToSet->virtual_width == fFramebuffer.Width()
+			&& modeToSet->virtual_height == fFramebuffer.Height()
+			&& (color_space)modeToSet->space == fFramebuffer.ColorSpace()) {
+			TRACE_CALL("NvAccelerant::SetDisplayMode: this mode is set already\n");
+			return;
+		}
 	}
 
 	{
@@ -730,7 +774,7 @@ void NvAccelerant::SetDisplayMode(display_mode* modeToSet)
 
 void NvAccelerant::GetDisplayMode(display_mode* currentMode)
 {
-	debug_printf("NvAccelerant::GetDisplayMode\n");
+	TRACE_CALL("NvAccelerant::GetDisplayMode\n");
 
 	if (fCurrentMode.timings.hVisible == 0) {
 		RaiseErrno(ENOENT);
@@ -740,7 +784,7 @@ void NvAccelerant::GetDisplayMode(display_mode* currentMode)
 
 void NvAccelerant::GetFrameBufferConfig(frame_buffer_config* frameBuffer)
 {
-	debug_printf("NvAccelerant::GetFrameBufferConfig\n");
+	TRACE_CALL("NvAccelerant::GetFrameBufferConfig\n");
 
 	if (!fFramebuffer.IsSet()) {
 		RaiseErrno(ENOENT);
@@ -752,7 +796,7 @@ void NvAccelerant::GetFrameBufferConfig(frame_buffer_config* frameBuffer)
 
 void NvAccelerant::GetPixelClockLimits(display_mode* dm, uint32* low, uint32* high)
 {
-	debug_printf("NvAccelerant::GetPixelClockLimits\n");
+	TRACE_CALL("NvAccelerant::GetPixelClockLimits\n");
 
 	*low = UINT32_MAX;
 	*high = 0;
@@ -776,14 +820,14 @@ void NvAccelerant::GetPixelClockLimits(display_mode* dm, uint32* low, uint32* hi
 
 uint32 NvAccelerant::DpmsCapabilities()
 {
-	debug_printf("NvAccelerant::DpmsCapabilities\n");
+	TRACE_CALL("NvAccelerant::DpmsCapabilities\n");
 
 	return B_DPMS_ON | B_DPMS_OFF;
 }
 
 uint32 NvAccelerant::DpmsMode()
 {
-	debug_printf("NvAccelerant::DpmsMode\n");
+	TRACE_CALL("NvAccelerant::DpmsMode\n");
 
 	switch (fDpmsState) {
 		case NV_KMS_DPY_ATTRIBUTE_DPMS_ON:
@@ -797,7 +841,7 @@ uint32 NvAccelerant::DpmsMode()
 
 void NvAccelerant::SetDpmsMode(uint32 dpms_flags)
 {
-	debug_printf("NvAccelerant::SetDpmsMode\n");
+	TRACE_CALL("NvAccelerant::SetDpmsMode\n");
 
 	NvS64 value;
 	switch (dpms_flags) {
@@ -825,7 +869,7 @@ void NvAccelerant::SetDpmsMode(uint32 dpms_flags)
 
 void NvAccelerant::GetPreferredDisplayMode(display_mode* preferredMode)
 {
-	debug_printf("NvAccelerant::GetPreferredDisplayMode\n");
+	TRACE_CALL("NvAccelerant::GetPreferredDisplayMode\n");
 
 	for (NvU32 i = 0;; i++) {
 		NvKmsValidateModeIndexParams params {};
@@ -848,14 +892,14 @@ void NvAccelerant::GetPreferredDisplayMode(display_mode* preferredMode)
 
 void NvAccelerant::GetMonitorInfo(monitor_info* info)
 {
-	debug_printf("NvAccelerant::GetMonitorInfo\n");
+	TRACE_CALL("NvAccelerant::GetMonitorInfo\n");
 
 	RaiseErrno(ENOSYS);
 }
 
 void NvAccelerant::GetEdidInfo(void* info, uint32 size, uint32* _version)
 {
-	debug_printf("NvAccelerant::GetEdidInfo\n");
+	TRACE_CALL("NvAccelerant::GetEdidInfo\n");
 
 	if (size < sizeof(struct edid1_info)) {
 		RaiseErrno(B_BUFFER_OVERFLOW);
