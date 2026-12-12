@@ -24,6 +24,58 @@ extern "C" {
 #include "common/edid.h"
 
 
+// Screen preferences' multi-monitor protocol (it comes from the Radeon driver, headers/private/graphics/radeon/accelerant_ext.h):
+// "Combine displays" is offered when ProposeMode() answers the request flag with the reply flag, and "Swap displays" is read and
+// written through ProposeMode() calls that carry the magic pixel clocks below.
+static const uint32 kMultiMonRequest = 1 << 25;
+static const uint32 kMultiMonReply = 1 << 26;
+static const uint16 kMultiMonSwap = 'sw';
+static const uint16 kMultiMonPrimary = 'pm';   // 0: the left half of a combined desktop is the primary monitor, 1: the right
+
+static const size_t kMaxOutputs = 2;
+
+// files in ~/config/settings
+static const char kSingleDisplayFile[] = "nvidia_gsp_single_display";   // exists: drive only the first monitor, as before
+static const char kSwapDisplaysFile[] = "nvidia_gsp_swap_displays";     // exists: the second monitor is the left one
+static const char kPrimaryRightFile[] = "nvidia_gsp_primary_right";      // exists: the right monitor is the primary one
+
+
+static bool SettingsPath(const char *name, char *path, size_t size)
+{
+	char dir[B_PATH_NAME_LENGTH];
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, -1, false, dir, sizeof(dir)) != B_OK) {
+		return false;
+	}
+	snprintf(path, size, "%s/%s", dir, name);
+	return true;
+}
+
+
+static bool SettingExists(const char *name)
+{
+	char path[B_PATH_NAME_LENGTH];
+	struct stat st;
+	return SettingsPath(name, path, sizeof(path)) && stat(path, &st) == 0;
+}
+
+
+static void SetSetting(const char *name, bool exists)
+{
+	char path[B_PATH_NAME_LENGTH];
+	if (!SettingsPath(name, path, sizeof(path))) {
+		return;
+	}
+	if (exists) {
+		int fd = open(path, O_WRONLY | O_CREAT, 0644);
+		if (fd >= 0) {
+			close(fd);
+		}
+	} else {
+		unlink(path);
+	}
+}
+
+
 static inline status_t ToErrorCode(const std::system_error &ex)
 {
 	if (ex.code().category() == std::generic_category()) {
@@ -137,11 +189,23 @@ private:
 	NvKmsApi fKms;
 	NvKmsDevice fKmsDev;
 	NvKmsDispHandle fDisp;
-	NVDpyId fDpyId;
-	NvU32 fHead;
+	NVDpyId fDpyId;     // the first monitor: app_server gets its EDID and preferred mode
+	NvU32 fHead;        // its head, which also gives the vertical retrace
 
-	std::vector<NvKmsMode> fModeList;
-	NvKmsMode fCurrentMode {};
+	struct Output {
+		NVDpyId dpyId;
+		NvU32 headMask;
+		NvU32 head;
+		std::vector<NvKmsMode> modes;   // the valid ones
+		NvKmsMode preferred {};
+		NvKmsMode current {};           // what its head is set to
+		bool active = false;
+	};
+	std::vector<Output> fOutputs;
+	bool fSwapDisplays = false;
+
+	std::vector<display_mode> fModeList;
+	display_mode fCurrentMode {};
 	NvKmsDpyAttributeDpmsValue fDpmsState = NV_KMS_DPY_ATTRIBUTE_DPMS_ON;
 	NvKmsBitmap fOldFramebuffer, fFramebuffer;
 
@@ -171,8 +235,14 @@ private:
 
 	NvAccelerant(int devFd);
 
-	NVDpyId FindConnectedDisplay(NVDpyIdList validDpys);
-	bool ValidateMode(const NvKmsMode &mode);
+	void FindConnectedDisplays(NVDpyIdList validDpys, bool report);
+	void AssignHeads();
+	void BuildModeLists();
+	bool ValidateMode(NVDpyId dpyId, const NvKmsMode &mode, bool anyRefresh = false, char *infoString = nullptr);
+	bool PickMode(const Output &output, const NvKmsMode &wanted, bool sameSize, NvKmsMode &picked);
+	bool IsSpanned(const display_mode &mode) const;
+	void CommitHeads(const NvKmsBitmap &framebuffer, const display_mode &mode, size_t outputCount);
+	void SetSwapDisplays(bool swap);
 
 	void UpdateCursor(bool updateImage, bool updatePos);
 
@@ -234,20 +304,28 @@ NvAccelerant::NvAccelerant(int devFd):
 
 		validDpys = params.reply.validDpys;
 	}
+	// A second monitor may be detected a little later than the first one, so look a few more times for it.
 	const int32 totalAttempts = 10;
+	const int32 secondMonitorAttempts = 5;
+	const bool single = SettingExists(kSingleDisplayFile);
 	for (int32 i = 0; i < totalAttempts; i++) {
-		fDpyId = FindConnectedDisplay(validDpys);
-		if (!nvDpyIdIsInvalid(fDpyId)) {
+		FindConnectedDisplays(validDpys, false);
+		if (fOutputs.size() >= kMaxOutputs || (!fOutputs.empty() && (single || i + 1 >= secondMonitorAttempts))) {
 			break;
 		}
-		debug_printf("nvidia_gsp: [%" B_PRId32 "/%" B_PRId32 "]: no connected displays\n", i, totalAttempts);
+		if (fOutputs.empty()) {
+			debug_printf("nvidia_gsp: [%" B_PRId32 "/%" B_PRId32 "]: no connected displays\n", i, totalAttempts);
+		}
 		snooze(100000);
 	}
-	if (nvDpyIdIsInvalid(fDpyId)) {
+	FindConnectedDisplays(validDpys, true);
+	if (fOutputs.empty()) {
 		RaiseErrno(ENODEV);
 	}
-
-	fHead = 0;
+	if (single) {
+		fOutputs.resize(1);
+	}
+	fSwapDisplays = SettingExists(kSwapDisplaysFile);
 
 	{
 		NvKmsGrabOwnershipParams params {};
@@ -255,52 +333,169 @@ NvAccelerant::NvAccelerant(int devFd):
 		CheckErrno(fKms.Control(NVKMS_IOCTL_GRAB_OWNERSHIP, &params, sizeof(params)));
 	}
 
-	for (NvU32 i = 0;; i++) {
-		NvKmsValidateModeIndexParams params {
-			.request = {
-				.deviceHandle = fKmsDev.Get(),
-				.dispHandle = fDisp,
-				.dpyId = fDpyId,
-				.modeIndex = i,
-			},
-		};
-		CheckErrno(fKms.Control(NVKMS_IOCTL_VALIDATE_MODE_INDEX, &params, sizeof(params)));
-		if (params.reply.end) {
-			break;
-		}
-		if (!ValidateMode(params.reply.mode)) {
-			continue;
-		}
-		fModeList.push_back(params.reply.mode);
-	}
+	AssignHeads();
+	fDpyId = fOutputs[0].dpyId;
+	fHead = fOutputs[0].head;
+	BuildModeLists();
 }
 
-NVDpyId NvAccelerant::FindConnectedDisplay(NVDpyIdList validDpys)
+void NvAccelerant::FindConnectedDisplays(NVDpyIdList validDpys, bool report)
 {
+	fOutputs.clear();
 	NVDpyId curDpyId = nvNextDpyIdInDpyIdListUnsorted(nvInvalidDpyId(), validDpys);
-	while (!nvDpyIdIsInvalid(curDpyId)) {
+	for (; !nvDpyIdIsInvalid(curDpyId); curDpyId = nvNextDpyIdInDpyIdListUnsorted(curDpyId, validDpys)) {
 		NvKmsQueryDpyDynamicDataParams params {};
 		params.request.deviceHandle = fKmsDev.Get();
 		params.request.dispHandle = fDisp;
 		params.request.dpyId = curDpyId;
 		CheckErrno(fKms.Control(NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA, &params, sizeof(params)));
-		if (params.reply.connected || params.reply.edid.valid) {
-			break;
+		const bool present = params.reply.connected || params.reply.edid.valid;
+
+		NvKmsQueryDpyStaticDataParams staticParams {};
+		staticParams.request.deviceHandle = fKmsDev.Get();
+		staticParams.request.dispHandle = fDisp;
+		staticParams.request.dpyId = curDpyId;
+		CheckErrno(fKms.Control(NVKMS_IOCTL_QUERY_DPY_STATIC_DATA, &staticParams, sizeof(staticParams)));
+
+		if (report) {
+			// (once per start: which monitors the card reports, the only way to tell why one stays dark)
+			debug_printf("nvidia_gsp: output 0x%x \"%s\": connected %d, edid %d, heads 0x%x\n",
+				(unsigned)nvDpyIdToNvU32(curDpyId), params.reply.name, (int)params.reply.connected,
+				(int)params.reply.edid.valid, (unsigned)staticParams.reply.headMask);
 		}
-		curDpyId = nvNextDpyIdInDpyIdListUnsorted(curDpyId, validDpys);
+
+		if (present && fOutputs.size() < kMaxOutputs) {
+			Output output {};
+			output.dpyId = curDpyId;
+			output.headMask = staticParams.reply.headMask;
+			fOutputs.push_back(output);
+		}
 	}
-	return curDpyId;
 }
 
-bool NvAccelerant::ValidateMode(const NvKmsMode &mode)
+void NvAccelerant::AssignHeads()
+{
+	NvU32 used = 0;
+	for (size_t i = 0; i < fOutputs.size();) {
+		const NvU32 available = fOutputs[i].headMask & ~used;
+		NvU32 head = 0;
+		while (head < fKmsDev.Info().numHeads && (available & (1U << head)) == 0) {
+			head++;
+		}
+		if (head >= fKmsDev.Info().numHeads) {
+			if (i == 0) {
+				RaiseErrno(ENODEV);
+			}
+			fOutputs.erase(fOutputs.begin() + i);
+			continue;
+		}
+		fOutputs[i].head = head;
+		used |= 1U << head;
+		i++;
+	}
+}
+
+void NvAccelerant::BuildModeLists()
+{
+	for (Output &output : fOutputs) {
+		bool havePreferred = false;
+		for (NvU32 i = 0;; i++) {
+			NvKmsValidateModeIndexParams params {
+				.request = {
+					.deviceHandle = fKmsDev.Get(),
+					.dispHandle = fDisp,
+					.dpyId = output.dpyId,
+					.modeIndex = i,
+				},
+			};
+			CheckErrno(fKms.Control(NVKMS_IOCTL_VALIDATE_MODE_INDEX, &params, sizeof(params)));
+			if (params.reply.end) {
+				break;
+			}
+			if (!ValidateMode(output.dpyId, params.reply.mode)) {
+				continue;
+			}
+			output.modes.push_back(params.reply.mode);
+			if (params.reply.preferredMode || !havePreferred) {
+				output.preferred = params.reply.mode;
+				havePreferred = true;
+			}
+		}
+	}
+
+	// the single desktop modes (with two monitors, both show the same picture)
+	for (const NvKmsMode &mode : fOutputs[0].modes) {
+		fModeList.push_back(ToHaikuMode(mode));
+	}
+	if (fOutputs.size() < 2) {
+		return;
+	}
+	// one desktop across the two monitors, for every resolution both can show
+	const size_t count = fModeList.size();
+	for (size_t i = 0; i < count; i++) {
+		display_mode mode = fModeList[i];
+		for (const NvKmsMode &other : fOutputs[1].modes) {
+			if (other.timings.hVisible == mode.timing.h_display && other.timings.vVisible == mode.timing.v_display) {
+				mode.virtual_width *= 2;
+				mode.flags |= B_SCROLL;
+				fModeList.push_back(mode);
+				break;
+			}
+		}
+	}
+}
+
+bool NvAccelerant::ValidateMode(NVDpyId dpyId, const NvKmsMode &mode, bool anyRefresh, char *infoString)
 {
 	NvKmsValidateModeParams params {};
 	params.request.deviceHandle = fKmsDev.Get();
 	params.request.dispHandle = fDisp;
-	params.request.dpyId = fDpyId;
+	params.request.dpyId = dpyId;
 	params.request.mode = mode;
+	if (anyRefresh) {
+		params.request.modeValidation.overrides = NVKMS_MODE_VALIDATION_NO_RRX1K_CHECK;
+	}
+	if (infoString != nullptr) {
+		params.request.infoStringSize = NVKMS_MODE_VALIDATION_MAX_INFO_STRING_LENGTH;
+		params.request.pInfoString = nvKmsPointerToNvU64(infoString);
+	}
 	CheckErrno(fKms.Control(NVKMS_IOCTL_VALIDATE_MODE, &params, sizeof(params)));
 	return params.reply.valid;
+}
+
+// The timings for one monitor: the wanted ones if it takes them, else its own of the same resolution with the closest refresh
+// rate, else (unless sameSize) its preferred mode, onto which the picture is then scaled.
+bool NvAccelerant::PickMode(const Output &output, const NvKmsMode &wanted, bool sameSize, NvKmsMode &picked)
+{
+	if (ValidateMode(output.dpyId, wanted, true)) {
+		picked = wanted;
+		return true;
+	}
+	const NvKmsMode *best = nullptr;
+	for (const NvKmsMode &mode : output.modes) {
+		if (mode.timings.hVisible != wanted.timings.hVisible || mode.timings.vVisible != wanted.timings.vVisible) {
+			continue;
+		}
+		if (best == nullptr
+			|| std::abs((int64)mode.timings.RRx1k - (int64)wanted.timings.RRx1k)
+				< std::abs((int64)best->timings.RRx1k - (int64)wanted.timings.RRx1k)) {
+			best = &mode;
+		}
+	}
+	if (best != nullptr) {
+		picked = *best;
+		return true;
+	}
+	if (sameSize || output.modes.empty()) {
+		return false;
+	}
+	picked = output.preferred;
+	return true;
+}
+
+bool NvAccelerant::IsSpanned(const display_mode &mode) const
+{
+	return mode.virtual_width == 2 * mode.timing.h_display;
 }
 
 NvAccelerant::~NvAccelerant()
@@ -578,8 +773,8 @@ void NvAccelerant::GetModeList(display_mode* mode)
 	TRACE_CALL("NvAccelerant::GetModeList\n");
 
 	int32 i = 0;
-	for (const auto &nvKmsMode: fModeList) {
-		mode[i++] = ToHaikuMode(nvKmsMode);
+	for (const auto &haikuMode: fModeList) {
+		mode[i++] = haikuMode;
 	}
 }
 
@@ -639,34 +834,72 @@ status_t NvAccelerant::ProposeMode(display_mode *target, display_mode *low, disp
 {
 	TRACE_CALL("NvAccelerant::ProposeMode\n");
 
-	for (int32 i = 0; i < fModeList.size(); i++) {
-		const auto &nvKmsMode = fModeList[i];
-		const auto mode = ToHaikuMode(nvKmsMode);
-		if (ModeTimingsEqual(target->timing, mode.timing)) {
+	const bool canCombine = fOutputs.size() > 1;
+
+	// The "Swap displays" and "Primary monitor" settings, tunneled through this call. The primary monitor changes nothing on the
+	// card: programs ask for it, and place their windows on that half of a combined desktop.
+	if (low->timing.pixel_clock == 'TKTK' && high->timing.pixel_clock == 'KTKT' && low->virtual_width == 0xffff) {
+		const uint16 code = target->h_display_start;
+		if (!canCombine || (code != kMultiMonSwap && code != kMultiMonPrimary)) {
+			return B_ERROR;
+		}
+		switch (target->v_display_start) {
+			case 0:
+				if (code == kMultiMonSwap) {
+					target->timing.flags = fSwapDisplays ? 1 : 0;
+				} else {
+					target->timing.flags = SettingExists(kPrimaryRightFile) ? 1 : 0;
+				}
+				return B_OK;
+			case 1:
+				if (code == kMultiMonSwap) {
+					SetSwapDisplays(target->timing.flags != 0);
+				} else {
+					SetSetting(kPrimaryRightFile, target->timing.flags != 0);
+				}
+				return B_OK;
+			default:
+				return B_ERROR;
+		}
+	}
+	// Screen preferences asking whether there is a second monitor to combine
+	if ((target->timing.flags & kMultiMonRequest) != 0) {
+		if (!canCombine) {
+			return B_ERROR;
+		}
+		target->timing.flags &= ~kMultiMonRequest;
+		target->timing.flags |= kMultiMonReply;
+		return B_OK;
+	}
+
+	const bool spanned = IsSpanned(*target);
+
+	for (const auto &mode : fModeList) {
+		if (IsSpanned(mode) == spanned && ModeTimingsEqual(target->timing, mode.timing)) {
 			return IsDisplayModeWithinBounds(*target, *low, *high) ? B_OK : B_BAD_VALUE;
 		}
 	}
 
 	uint32 reqRefreshRate = CalcRefreshRate(target->timing);
-	int32 bestCandidateIdx = -1;
-	for (int32 i = 0; i < fModeList.size(); i++) {
-		const auto &nvKmsMode = fModeList[i];
-		const auto timings = ToHaikuModeTimings(nvKmsMode.timings);
+	const display_mode *best = nullptr;
+	for (const auto &mode : fModeList) {
+		const auto &timings = mode.timing;
 		if (
+			IsSpanned(mode) == spanned &&
 			timings.h_display == target->timing.h_display &&
 			timings.v_display == target->timing.v_display &&
 			(timings.flags & B_TIMING_INTERLACED) == (target->timing.flags & B_TIMING_INTERLACED)
 		) {
-			if (bestCandidateIdx < 0 || std::abs((int64)nvKmsMode.timings.RRx1k - (int64)reqRefreshRate) < std::abs((int64)fModeList[bestCandidateIdx].timings.RRx1k - (int64)reqRefreshRate)) {
-				bestCandidateIdx = i;
+			if (best == nullptr || std::abs((int64)CalcRefreshRate(timings) - (int64)reqRefreshRate) < std::abs((int64)CalcRefreshRate(best->timing) - (int64)reqRefreshRate)) {
+				best = &mode;
 			}
 		}
 	}
-	if (bestCandidateIdx < 0) {
+	if (best == nullptr) {
 		return B_ERROR;
 	}
 
-	target->timing = ToHaikuModeTimings(fModeList[bestCandidateIdx].timings);
+	target->timing = best->timing;
 
 	return IsDisplayModeWithinBounds(*target, *low, *high) ? B_OK : B_BAD_VALUE;
 }
@@ -675,8 +908,9 @@ void NvAccelerant::SetDisplayMode(display_mode* modeToSet)
 {
 	TRACE_CALL("NvAccelerant::SetDisplayMode\n");
 
+	const bool spanned = IsSpanned(*modeToSet) && fOutputs.size() > 1;
 	if (
-		modeToSet->virtual_width != modeToSet->timing.h_display ||
+		(!spanned && modeToSet->virtual_width != modeToSet->timing.h_display) ||
 		modeToSet->virtual_height != modeToSet->timing.v_display ||
 		modeToSet->h_display_start != 0 ||
 		modeToSet->v_display_start != 0
@@ -688,9 +922,9 @@ void NvAccelerant::SetDisplayMode(display_mode* modeToSet)
 	// modeset again (the head is shut down and brought up, a new frame buffer is made and the old one dropped) takes long
 	// enough for app_server's compositor to be at work with the screen it has just let go of (it crashed in
 	// Compositor::_Present), and blanks the screen for no reason. The same mode on the same frame buffer is left as it is.
-	if (fFramebuffer.IsSet() && fCurrentMode.timings.hVisible != 0) {
+	if (fFramebuffer.IsSet() && fCurrentMode.timing.h_display != 0) {
 		// (the mode that was set is compared with the one asked for as it would be set: the same conversion on both sides)
-		const NvModeTimings &set = fCurrentMode.timings;
+		const NvModeTimings set = ToNvKmsMode(fCurrentMode).timings;
 		const NvModeTimings wanted = ToNvKmsMode(*modeToSet).timings;
 		if (set.pixelClockHz == wanted.pixelClockHz
 			&& set.hVisible == wanted.hVisible && set.hSyncStart == wanted.hSyncStart
@@ -707,61 +941,109 @@ void NvAccelerant::SetDisplayMode(display_mode* modeToSet)
 		}
 	}
 
+	// every monitor's timings are chosen before anything is changed
+	const NvKmsMode wanted = ToNvKmsMode(*modeToSet);
 	{
 		char infoString[NVKMS_MODE_VALIDATION_MAX_INFO_STRING_LENGTH] {};
-		NvKmsValidateModeParams params {};
-		params.request.deviceHandle = fKmsDev.Get();
-		params.request.dispHandle = fDisp;
-		params.request.dpyId = fDpyId;
-		params.request.modeValidation.overrides = NVKMS_MODE_VALIDATION_NO_RRX1K_CHECK;
-		params.request.mode = ToNvKmsMode(*modeToSet);
-		params.request.infoStringSize = NVKMS_MODE_VALIDATION_MAX_INFO_STRING_LENGTH;
-		params.request.pInfoString = nvKmsPointerToNvU64(infoString);
-		CheckErrno(fKms.Control(NVKMS_IOCTL_VALIDATE_MODE, &params, sizeof(params)));
-		if (!params.reply.valid) {
+		if (!ValidateMode(fOutputs[0].dpyId, wanted, true, infoString)) {
 			debug_printf("[!] mode validation failed\n");
 			debug_printf("%s", infoString);
 			RaiseErrno(EINVAL);
 		}
 	}
+	std::vector<NvKmsMode> headModes {wanted};
+	for (size_t i = 1; i < fOutputs.size(); i++) {
+		NvKmsMode picked {};
+		if (!PickMode(fOutputs[i], wanted, spanned, picked)) {
+			if (spanned) {
+				RaiseErrno(EINVAL);
+			}
+			break;
+		}
+		headModes.push_back(picked);
+	}
 
 	NvKmsBitmap newFramebuffer(fRmDev, fKmsDev, modeToSet->virtual_width, modeToSet->virtual_height, (color_space)modeToSet->space);
+
+	for (size_t i = 0; i < headModes.size(); i++) {
+		fOutputs[i].current = headModes[i];
+	}
+	display_mode applied = ToHaikuMode(wanted);
+	applied.space = modeToSet->space;
+	applied.virtual_width = modeToSet->virtual_width;
+	if (spanned) {
+		applied.flags |= B_SCROLL;
+	}
+
+	try {
+		CommitHeads(newFramebuffer, applied, headModes.size());
+	} catch (const std::system_error&) {
+		if (spanned || headModes.size() < 2) {
+			throw;
+		}
+		// better one monitor than none
+		debug_printf("[!] nvidia_gsp: both monitors failed, using the first one only\n");
+		CommitHeads(newFramebuffer, applied, 1);
+	}
+	fCurrentMode = applied;
+
+	fOldFramebuffer = std::move(fFramebuffer);
+	fFramebuffer = std::move(newFramebuffer);
+}
+
+// Sets the heads of the first outputCount monitors to scan out the frame buffer (each from its half of it if the mode spans
+// both, else all from the whole of it) and turns any other head off.
+void NvAccelerant::CommitHeads(const NvKmsBitmap &framebuffer, const display_mode &mode, size_t outputCount)
+{
+	const bool spanned = IsSpanned(mode);
 
 	// the head is shut down and brought up again: the vblank sem control has to be enabled again afterwards
 	DisableVblankSemControl();
 
-	{
-		NvKmsSetModeParams params {};
-		params.request.deviceHandle = fKmsDev.Get();
-		params.request.commit = true;
-		params.request.requestedDispsBitMask |= 1U << 0;
-		params.request.disp[0].requestedHeadsBitMask |= 1U << 0;
-		params.request.disp[0].head[0].dpyIdList = nvAddDpyIdToEmptyDpyIdList(fDpyId);
-		params.request.disp[0].head[0].mode = ToNvKmsMode(*modeToSet);
-		params.request.disp[0].head[0].modeValidationParams.overrides = NVKMS_MODE_VALIDATION_NO_RRX1K_CHECK;
-		params.request.disp[0].head[0].viewPortOut = {.x = 0, .y = 0, .width = modeToSet->timing.h_display, .height = modeToSet->timing.v_display};
-		params.request.disp[0].head[0].viewPortSizeIn = {.width = modeToSet->timing.h_display, .height = modeToSet->timing.v_display};
-		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].surface.handle[0] = newFramebuffer.Surface().Get();
-		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].surface.specified = true;
-		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].sizeIn.val = {.width = newFramebuffer.Width(), .height = newFramebuffer.Height()};
-		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].sizeIn.specified = true;
-		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].sizeOut.val = {.width = newFramebuffer.Width(), .height = newFramebuffer.Height()};
-		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].sizeOut.specified = true;
-
-		try {
-			CheckErrno(fKms.Control(NVKMS_IOCTL_SET_MODE, &params, sizeof(params)));
-		} catch (const std::system_error&) {
-			debug_printf("[!] NvAccelerant: SetMode failed\n");
-			debug_printf("  status: %d\n", params.reply.status);
-			debug_printf("  disp[0].status: %d\n", params.reply.disp[0].status);
-			debug_printf("  disp[0].head[0].status: %d\n", params.reply.disp[0].head[0].status);
-			throw;
-		}
+	NvKmsSetModeParams params {};
+	params.request.deviceHandle = fKmsDev.Get();
+	params.request.commit = true;
+	params.request.requestedDispsBitMask |= 1U << 0;
+	if (fOutputs.size() > 1) {
+		// all heads are stated, so that none keeps driving a monitor from an earlier setting
+		params.request.disp[0].requestedHeadsBitMask = (1U << fKmsDev.Info().numHeads) - 1;
 	}
-	fCurrentMode = ToNvKmsMode(*modeToSet);
 
-	fOldFramebuffer = std::move(fFramebuffer);
-	fFramebuffer = std::move(newFramebuffer);
+	for (size_t i = 0; i < outputCount; i++) {
+		const Output &output = fOutputs[i];
+		const uint16 column = spanned ? (fSwapDisplays ? 1 - i : i) : 0;
+
+		params.request.disp[0].requestedHeadsBitMask |= 1U << output.head;
+		auto &head = params.request.disp[0].head[output.head];
+		head.dpyIdList = nvAddDpyIdToEmptyDpyIdList(output.dpyId);
+		head.mode = output.current;
+		head.modeValidationParams.overrides = NVKMS_MODE_VALIDATION_NO_RRX1K_CHECK;
+		head.viewPortSizeIn = {.width = mode.timing.h_display, .height = mode.timing.v_display};
+		head.flip.viewPortIn.specified = true;
+		head.flip.viewPortIn.point = {.x = (NvU16)(column * mode.timing.h_display), .y = 0};
+		head.flip.layer[NVKMS_MAIN_LAYER].surface.handle[0] = framebuffer.Surface().Get();
+		head.flip.layer[NVKMS_MAIN_LAYER].surface.specified = true;
+		head.flip.layer[NVKMS_MAIN_LAYER].sizeIn.val = {.width = (NvU16)framebuffer.Width(), .height = (NvU16)framebuffer.Height()};
+		head.flip.layer[NVKMS_MAIN_LAYER].sizeIn.specified = true;
+		head.flip.layer[NVKMS_MAIN_LAYER].sizeOut.val = {.width = (NvU16)framebuffer.Width(), .height = (NvU16)framebuffer.Height()};
+		head.flip.layer[NVKMS_MAIN_LAYER].sizeOut.specified = true;
+	}
+	for (size_t i = 0; i < fOutputs.size(); i++) {
+		fOutputs[i].active = i < outputCount;
+	}
+
+	try {
+		CheckErrno(fKms.Control(NVKMS_IOCTL_SET_MODE, &params, sizeof(params)));
+	} catch (const std::system_error&) {
+		debug_printf("[!] NvAccelerant: SetMode failed\n");
+		debug_printf("  status: %d\n", params.reply.status);
+		debug_printf("  disp[0].status: %d\n", params.reply.disp[0].status);
+		for (size_t i = 0; i < outputCount; i++) {
+			debug_printf("  disp[0].head[%" B_PRIu32 "].status: %d\n", (uint32)fOutputs[i].head,
+				params.reply.disp[0].head[fOutputs[i].head].status);
+		}
+		throw;
+	}
 
 	if (fRetraceSem >= 0) {
 		try {
@@ -772,14 +1054,27 @@ void NvAccelerant::SetDisplayMode(display_mode* modeToSet)
 	}
 }
 
+void NvAccelerant::SetSwapDisplays(bool swap)
+{
+	SetSetting(kSwapDisplaysFile, swap);
+	if (swap == fSwapDisplays) {
+		return;
+	}
+	fSwapDisplays = swap;
+	// app_server does not set the mode again if only this changed, so a spanned desktop is rearranged now
+	if (fFramebuffer.IsSet() && IsSpanned(fCurrentMode)) {
+		CommitHeads(fFramebuffer, fCurrentMode, fOutputs.size());
+	}
+}
+
 void NvAccelerant::GetDisplayMode(display_mode* currentMode)
 {
 	TRACE_CALL("NvAccelerant::GetDisplayMode\n");
 
-	if (fCurrentMode.timings.hVisible == 0) {
+	if (fCurrentMode.timing.h_display == 0) {
 		RaiseErrno(ENOENT);
 	}
-	*currentMode = ToHaikuMode(fCurrentMode);
+	*currentMode = fCurrentMode;
 }
 
 void NvAccelerant::GetFrameBufferConfig(frame_buffer_config* frameBuffer)
@@ -801,9 +1096,8 @@ void NvAccelerant::GetPixelClockLimits(display_mode* dm, uint32* low, uint32* hi
 	*low = UINT32_MAX;
 	*high = 0;
 
-	for (int32 i = 0; i < fModeList.size(); i++) {
-		const auto &nvKmsMode = fModeList[i];
-		const auto timing = ToHaikuModeTimings(nvKmsMode.timings);
+	for (const auto &mode : fModeList) {
+		const auto &timing = mode.timing;
 		if (
 			timing.h_display == dm->timing.h_display &&
 			timing.v_display == dm->timing.v_display &&
@@ -855,11 +1149,14 @@ void NvAccelerant::SetDpmsMode(uint32 dpms_flags)
 			RaiseErrno(EINVAL);
 	}
 
-	{
+	for (size_t i = 0; i < fOutputs.size(); i++) {
+		if (i > 0 && !fOutputs[i].active) {
+			continue;
+		}
 		NvKmsSetDpyAttributeParams params {};
 		params.request.deviceHandle = fKmsDev.Get();
 		params.request.dispHandle = fDisp;
-		params.request.dpyId = fDpyId;
+		params.request.dpyId = fOutputs[i].dpyId;
 		params.request.attribute = NV_KMS_DPY_ATTRIBUTE_DPMS;
 		params.request.value = value;
 		CheckErrno(fKms.Control(NVKMS_IOCTL_SET_DPY_ATTRIBUTE, &params, sizeof(params)));
